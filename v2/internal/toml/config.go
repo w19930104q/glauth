@@ -111,6 +111,7 @@ func parseConfigFile(configFileLocation string, args map[string]interface{}) (*c
 		if err != nil {
 			return cfg, fmt.Errorf("non-existent config path: %s", configFileLocation)
 		}
+		cfg.ConfigFile = configFileLocation
 
 		if fInfo.IsDir() { // multiple files in a directory
 			rawCfgStruct := make(map[string]interface{})

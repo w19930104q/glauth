@@ -73,7 +73,10 @@ type (
 	}
 
 	Behaviors struct {
-		IgnoreCapabilities    bool
+		IgnoreCapabilities bool
+		// The failed-bind fields below are retained for compatibility with
+		// existing config files; account lockout is always enforced at five
+		// consecutive failures per account for 15 minutes.
 		LimitFailedBinds      bool
 		NumberOfFailedBinds   int
 		PeriodOfFailedBinds   time.Duration

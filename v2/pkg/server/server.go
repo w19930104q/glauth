@@ -52,6 +52,9 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 	var helper handler.Handler
 
 	loh := handler.NewLDAPOpsHelper(s.tracer)
+	accountLocks := handler.NewAccountLockManager(handler.AccountLockOptions{
+		StatePath: handler.DefaultAccountLockStatePath(s.c.ConfigFile),
+	})
 
 	// instantiate the helper, if any
 	if s.c.Helper.Enabled {
@@ -189,13 +192,14 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 			return nil, fmt.Errorf("unsupported backend %s - must be one of 'config', 'ldap','owncloud' or 'plugin'", backend.Datastore)
 		}
 		s.log.Info().Str("datastore", backend.Datastore).Int("position", i).Msg("Loading backend")
+		frontHandler := handler.WithAccountLock(h, accountLocks, s.log)
 
 		// Only our first backend will answer proper LDAP queries.
 		// Note that this could evolve towars something nicer where we would maintain
 		// multiple binders in addition to the existing multiple LDAP backends
 		if i == 0 {
-			s.l.BindFunc("", h)
-			s.l.SearchFunc("", h)
+			s.l.BindFunc("", frontHandler)
+			s.l.SearchFunc("", frontHandler)
 			s.l.CloseFunc("", h)
 		}
 		allHandlers.Handlers[i] = h
