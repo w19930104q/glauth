@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	"github.com/glauth/glauth/v2/pkg/config"
 	"github.com/glauth/glauth/v2/pkg/stats"
@@ -41,6 +43,7 @@ type ldapHandler struct {
 
 	monitor monitoring.MonitorInterface
 	tracer  trace.Tracer
+	audit   *audit.Recorder
 }
 
 // global lock for ldapHandler sessions & servers manipulation
@@ -80,6 +83,7 @@ func NewLdapHandler(opts ...Option) Handler {
 		attm:     ldapattributematcher,
 		monitor:  options.Monitor,
 		tracer:   options.Tracer,
+		audit:    options.Audit,
 	}
 	// parse LDAP URLs
 	for _, ldapurl := range handler.backend.Servers {
@@ -109,6 +113,28 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 		)
 	}()
 
+	auditSource, auditPort := audit.SourceAddress(conn.RemoteAddr().String())
+	auditEvent := audit.Event{
+		Time:       time.Now(),
+		Account:    audit.NormalizeAccount(bindDN, h.backend.NameFormatAsArray),
+		BindDN:     bindDN,
+		Source:     auditSource,
+		SourcePort: auditPort,
+		Backend:    h.backend.Datastore,
+	}
+	auditReason := ""
+	defer func() {
+		auditEvent.Success = result == ldap.LDAPResultSuccess && err == nil
+		auditEvent.LDAPResultCode = int(result)
+		if !auditEvent.Success {
+			if auditReason == "" {
+				auditReason = classifyBindResult(result)
+			}
+			auditEvent.ReasonCategory = auditReason
+		}
+		h.audit.Record(auditEvent)
+	}()
+
 	h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind request")
 
 	//	if h.helper != nil {
@@ -131,6 +157,7 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 			// Not knowing whether a record exists is not the same as knowing
 			// there is none: refuse rather than waive the second factor.
 			h.log.Error().Str("binddn", bindDN).Err(err).Msg("Local record lookup failed: refusing bind rather than waiving OTP/YubiKey checks")
+			auditReason = audit.ReasonBackendError
 			return ldap.LDAPResultOperationsError, nil
 		}
 
@@ -145,6 +172,7 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 			// the proxy sibling of the config-backend fix in #470).
 			if user.Disabled {
 				h.log.Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind attempt on disabled account")
+				auditReason = audit.ReasonAccountDisabled
 				return ldap.LDAPResultInvalidCredentials, nil
 			}
 			if len(user.OTPSecret) == 0 {
@@ -160,6 +188,7 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 
 		if !validotp {
 			h.log.Debug().Msg(fmt.Sprintf("Bind Error: invalid OTP token as %s from %s", bindDN, conn.RemoteAddr().String()))
+			auditReason = audit.ReasonSecondFactorFailed
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 	}
@@ -169,16 +198,33 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 	if err != nil {
 		stats.Frontend.Add("bind_ldapSession_errors", 1)
 		h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Err(err).Msg("could not get session")
+		auditReason = audit.ReasonSessionError
 		return ldap.LDAPResultOperationsError, err
 	}
 	if err := s.ldap.Bind(bindDN, bindSimplePw); err != nil {
 		stats.Frontend.Add("bind_errors", 1)
 		h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid creds")
+		auditReason = classifyUpstreamBindError(err)
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 	stats.Frontend.Add("bind_successes", 1)
 	h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("bind success")
 	return ldap.LDAPResultSuccess, nil
+}
+
+func classifyUpstreamBindError(err error) string {
+	var ldapErr *ldap.Error
+	if errors.As(err, &ldapErr) {
+		switch ldapErr.ResultCode {
+		case ldap.LDAPResultInvalidCredentials:
+			return audit.ReasonInvalidCredentials
+		case ldap.LDAPResultUnwillingToPerform:
+			return audit.ReasonRateLimited
+		case ldap.LDAPResultOperationsError, ldap.LDAPResultUnavailable, ldap.ErrorNetwork:
+			return audit.ReasonBackendError
+		}
+	}
+	return audit.ReasonBackendError
 }
 
 func (h ldapHandler) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (result ldap.ServerSearchResult, err error) {

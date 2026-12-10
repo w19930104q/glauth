@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/GeertJohan/yubigo"
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	"github.com/glauth/glauth/v2/pkg/config"
 	"github.com/glauth/glauth/v2/pkg/handler"
@@ -27,6 +28,7 @@ type LdapSvc struct {
 	monitor  monitoring.MonitorInterface
 	tracer   trace.Tracer
 	log      zerolog.Logger
+	audit    *audit.Recorder
 }
 
 func NewServer(opts ...Option) (*LdapSvc, error) {
@@ -37,6 +39,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 		c:       options.Config,
 		monitor: options.Monitor,
 		tracer:  options.Tracer,
+		audit:   options.Audit,
 	}
 
 	var err error
@@ -51,7 +54,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 
 	var helper handler.Handler
 
-	loh := handler.NewLDAPOpsHelper(s.tracer)
+	loh := handler.NewLDAPOpsHelper(s.tracer, s.audit)
 
 	// instantiate the helper, if any
 	if s.c.Helper.Enabled {
@@ -63,6 +66,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.YubiAuth(s.yubiAuth),
 				handler.LDAPHelper(loh),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		case "plugin":
 			plug, err := plugin.Open(s.c.Helper.Plugin)
@@ -86,6 +90,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.YubiAuth(s.yubiAuth),
 				handler.LDAPHelper(loh),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		default:
 			return nil, fmt.Errorf("unsupported helper %s - must be one of 'config', 'plugin'", s.c.Helper.Datastore)
@@ -129,6 +134,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.Helper(helper),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		case "owncloud":
 			h = handler.NewOwnCloudHandler(
@@ -136,6 +142,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.Logger(&s.log),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		case "config":
 			h = handler.NewConfigHandler(
@@ -146,6 +153,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.LDAPHelper(loh),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		case "plugin":
 			plug, err := plugin.Open(backend.Plugin)
@@ -171,6 +179,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.LDAPHelper(loh),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 		case "embed":
 			h, err = NewEmbed(
@@ -181,6 +190,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.LDAPHelper(loh),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
+				handler.Audit(s.audit),
 			)
 			if err != nil {
 				return nil, err

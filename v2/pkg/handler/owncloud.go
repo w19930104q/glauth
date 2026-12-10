@@ -17,6 +17,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	"github.com/glauth/glauth/v2/pkg/config"
 	"github.com/glauth/glauth/v2/pkg/stats"
@@ -41,6 +42,7 @@ type ownCloudHandler struct {
 
 	monitor monitoring.MonitorInterface
 	tracer  trace.Tracer
+	audit   *audit.Recorder
 }
 
 // global lock for ownCloudHandler sessions & servers manipulation
@@ -66,6 +68,7 @@ func NewOwnCloudHandler(opts ...Option) Handler {
 		},
 		monitor: options.Monitor,
 		tracer:  options.Tracer,
+		audit:   options.Audit,
 	}
 }
 
@@ -88,8 +91,32 @@ func (h ownCloudHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (resul
 		)
 	}()
 
+	auditSource, auditPort := audit.SourceAddress(conn.RemoteAddr().String())
+	auditEvent := audit.Event{
+		Time:       time.Now(),
+		Account:    audit.NormalizeAccount(bindDN, h.backend.NameFormatAsArray),
+		BindDN:     bindDN,
+		Source:     auditSource,
+		SourcePort: auditPort,
+		Backend:    h.backend.Datastore,
+	}
+	auditReason := ""
+	defer func() {
+		auditEvent.Success = result == ldap.LDAPResultSuccess && err == nil
+		auditEvent.LDAPResultCode = int(result)
+		if !auditEvent.Success {
+			if auditReason == "" {
+				auditReason = classifyBindResult(result)
+			}
+			auditEvent.ReasonCategory = auditReason
+		}
+		h.audit.Record(auditEvent)
+	}()
+
 	bindDN = strings.ToLower(bindDN)
 	baseDN := strings.ToLower("," + h.backend.BaseDN)
+	auditEvent.BindDN = bindDN
+	auditEvent.Account = audit.NormalizeAccount(bindDN, h.backend.NameFormatAsArray)
 
 	h.log.Debug().Str("binddn", bindDN).Str("basedn", h.backend.BaseDN).Str("src", conn.RemoteAddr().String()).Msg("Bind request")
 
@@ -98,11 +125,13 @@ func (h ownCloudHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (resul
 	// parse the bindDN - ensure that the bindDN ends with the BaseDN
 	if !strings.HasSuffix(bindDN, baseDN) {
 		h.log.Warn().Str("binddn", bindDN).Str("basedn", h.backend.BaseDN).Msg("BindDN not part of our BaseDN")
+		auditReason = audit.ReasonInvalidBindDN
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 	parts := strings.Split(strings.TrimSuffix(bindDN, baseDN), ",")
 	if len(parts) > 2 {
 		h.log.Warn().Str("binddn", bindDN).Int("numparts", len(parts)).Msg("BindDN should have only one or two parts")
+		auditReason = audit.ReasonInvalidBindDN
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 	userName := strings.TrimPrefix(parts[0], "cn=")
@@ -110,12 +139,16 @@ func (h ownCloudHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (resul
 	// An empty or non-segment name cannot identify a user; reject before login.
 	if userName == "" || unsafePathSegment(userName) {
 		h.log.Warn().Str("username", userName).Msg("Rejecting bind: user name is not a valid path segment")
+		auditReason = audit.ReasonInvalidBindDN
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
+	auditEvent.Account = userName
 
 	// try to login
-	if !h.login(userName, bindSimplePw) {
+	loginOK, loginReason := h.login(userName, bindSimplePw)
+	if !loginOK {
 		h.log.Warn().Str("username", userName).Str("basedn", h.backend.BaseDN).Msg("Login failed")
+		auditReason = loginReason
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 
@@ -306,7 +339,7 @@ func (h ownCloudHandler) Close(boundDN string, conn net.Conn) error {
 	return nil
 }
 
-func (h ownCloudHandler) login(name, pw string) bool {
+func (h ownCloudHandler) login(name, pw string) (bool, string) {
 	var req *http.Request
 	if h.backend.UseGraphAPI {
 		// TODO oc10 graphapi app should implement /me
@@ -319,21 +352,30 @@ func (h ownCloudHandler) login(name, pw string) bool {
 	}
 	if req == nil {
 		h.log.Error().Msg("failed login: could not build request (check backend server URL)")
-		return false
+		return false, audit.ReasonBackendError
 	}
 	req.SetBasicAuth(name, pw)
 	resp, err := h.client.Do(req)
 	if err != nil {
 		// resp is nil on error; must not read resp.StatusCode here.
 		h.log.Error().Err(err).Msg("failed login")
-		return false
+		return false, audit.ReasonBackendError
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		h.log.Error().Int("status", resp.StatusCode).Msg("failed login")
-		return false
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return false, audit.ReasonInvalidCredentials
+		case http.StatusNotFound:
+			return false, audit.ReasonAccountNotFound
+		case http.StatusTooManyRequests:
+			return false, audit.ReasonRateLimited
+		default:
+			return false, audit.ReasonBackendError
+		}
 	}
-	return true
+	return true, ""
 }
 
 type OCSGroupsResponse struct {

@@ -72,6 +72,16 @@ type (
 		TLS         bool
 	}
 
+	// Audit configures persistent authentication/bind auditing. Enabled is a
+	// pointer so an omitted [audit] section keeps the default enabled behavior,
+	// while an explicit enabled = false disables auditing.
+	Audit struct {
+		Enabled    *bool
+		Path       string
+		MaxRecords int
+		QueueSize  int
+	}
+
 	Behaviors struct {
 		IgnoreCapabilities    bool
 		LimitFailedBinds      bool
@@ -130,6 +140,7 @@ type (
 
 	Config struct {
 		API                API
+		Audit              Audit
 		Backend            Backend // Deprecated
 		Backends           []Backend
 		Helper             Helper

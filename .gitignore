@@ -3,6 +3,8 @@ v2/certs/
 v2/bin
 v2/docker/assets/linux
 v2/gl.db
+v2/glauth-auth-audit.jsonl
+v2/*.audit.jsonl
 v2/buildlogs
 .idea/
 .vscode/

@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/GeertJohan/yubigo"
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/pkg/config"
 	"github.com/glauth/glauth/v2/pkg/stats"
 	"github.com/glauth/ldap"
@@ -319,13 +320,17 @@ type LDAPOpsHelper struct {
 	nextPruning time.Time
 
 	tracer trace.Tracer
+	audit  *audit.Recorder
 }
 
-func NewLDAPOpsHelper(tracer trace.Tracer) LDAPOpsHelper {
+func NewLDAPOpsHelper(tracer trace.Tracer, auditors ...*audit.Recorder) LDAPOpsHelper {
 	helper := LDAPOpsHelper{
 		sources:     make(map[string]*sourceInfo),
 		nextPruning: time.Now(),
 		tracer:      tracer,
+	}
+	if len(auditors) > 0 {
+		helper.audit = auditors[0]
 	}
 	return helper
 }
@@ -338,11 +343,36 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.Bind")
 	defer span.End()
 
+	auditSource, auditPort := audit.SourceAddress(conn.RemoteAddr().String())
+	auditEvent := audit.Event{
+		Time:       time.Now(),
+		Account:    audit.NormalizeAccount(bindDN, h.GetBackend().NameFormatAsArray),
+		BindDN:     bindDN,
+		Source:     auditSource,
+		SourcePort: auditPort,
+		Backend:    h.GetBackend().Datastore,
+	}
+	auditReason := ""
+	defer func() {
+		auditEvent.Success = resultCode == ldap.LDAPResultSuccess && err == nil
+		auditEvent.LDAPResultCode = int(resultCode)
+		if !auditEvent.Success {
+			if auditReason == "" {
+				auditReason = classifyBindResult(resultCode)
+			}
+			auditEvent.ReasonCategory = auditReason
+		}
+		l.audit.Record(auditEvent)
+	}()
+
 	if l.isInTimeout(ctx, h, conn) {
+		auditReason = audit.ReasonRateLimited
 		return ldap.LDAPResultUnwillingToPerform, nil
 	}
 
 	bindDN = strings.ToLower(bindDN)
+	auditEvent.BindDN = bindDN
+	auditEvent.Account = audit.NormalizeAccount(bindDN, h.GetBackend().NameFormatAsArray)
 
 	h.GetLog().Info().Str("binddn", bindDN).Str("basedn", h.GetBackend().BaseDN).Str("src", conn.RemoteAddr().String()).Msg("Bind request")
 
@@ -351,6 +381,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// Special Case: bind as anonymous
 	if bindDN == "" && bindSimplePw == "" {
 		stats.Frontend.Add("bind_successes", 1)
+		auditEvent.Account = audit.AccountAnonymous
 		h.GetLog().Info().Str("src", conn.RemoteAddr().String()).Msg("Anonymous Bind success")
 		return ldap.LDAPResultSuccess, nil
 	}
@@ -359,17 +390,20 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// mechanism. It must not establish the named user's authorization state.
 	if isUnauthenticatedSimpleBind(bindDN, bindSimplePw) {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("unauthenticated bind rejected")
+		auditReason = audit.ReasonUnauthenticatedBind
 		return ldap.LDAPResultUnwillingToPerform, nil
 	}
 
-	user, ldapcode := l.findUser(ctx, h, bindDN, true /* checkGroup */)
+	user, ldapcode, findReason := l.findUserWithReason(ctx, h, bindDN, true /* checkGroup */)
 	if ldapcode != ldap.LDAPResultSuccess {
+		auditReason = findReason
 		return ldapcode, nil
 	}
 
 	// a disabled account must never authenticate, on any backend
 	if user.Disabled {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind attempt on disabled account")
+		auditReason = audit.ReasonAccountDisabled
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 
@@ -417,12 +451,14 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 			decoded, err := hex.DecodeString(appPw)
 			if err != nil {
 				h.GetLog().Info().Str("incorrect stored hash", "(omitted)").Msg("invalid app credentials")
+				auditReason = audit.ReasonVerifierError
 			} else {
 				if bcrypt.CompareHashAndPassword(decoded, []byte(untouchedBindSimplePw)) == nil {
 					stats.Frontend.Add("bind_successes", 1)
 					h.GetLog().Info().Int("index", index).Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind success using app pw")
 					return ldap.LDAPResultSuccess, nil
 				}
+				auditReason = audit.ReasonInvalidPassword
 			}
 		}
 	}
@@ -432,6 +468,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		for index, appPw := range user.PassAppSHA256 {
 			if appPw != hex.EncodeToString(hashFull.Sum(nil)) {
 				h.GetLog().Info().Int("index", index).Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Attempt to bind app pw failed")
+				auditReason = audit.ReasonInvalidPassword
 			} else {
 				stats.Frontend.Add("bind_successes", 1)
 				h.GetLog().Info().Int("index", index).Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind success using app pw")
@@ -443,6 +480,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		err := user.PassAppCustom(user, untouchedBindSimplePw)
 		if err != nil {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Str("error", err.Error()).Msg("Attempt to bind app custom auth failed")
+			auditReason = audit.ReasonAppAuthenticationFailed
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 
@@ -454,6 +492,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// Then ensure the OTP is valid before checking
 	if !validotp {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid OTP token")
+		auditReason = audit.ReasonSecondFactorFailed
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 
@@ -463,6 +502,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	if user.PassBcrypt == "" && user.PassSHA256 == "" {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
 		l.maybePutInTimeout(ctx, h, conn, true)
+		auditReason = audit.ReasonCredentialNotConfigured
 		return ldap.LDAPResultInvalidCredentials, nil
 	}
 
@@ -471,11 +511,13 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		decoded, err := hex.DecodeString(user.PassBcrypt)
 		if err != nil {
 			h.GetLog().Info().Str("incorrect stored hash", "(omitted)").Msg("invalid credentials")
+			auditReason = audit.ReasonVerifierError
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 		if bcrypt.CompareHashAndPassword(decoded, []byte(bindSimplePw)) != nil {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
 			l.maybePutInTimeout(ctx, h, conn, true)
+			auditReason = audit.ReasonInvalidPassword
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 	}
@@ -485,6 +527,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		if user.PassSHA256 != hex.EncodeToString(hash.Sum(nil)) {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
 			l.maybePutInTimeout(ctx, h, conn, true)
+			auditReason = audit.ReasonInvalidPassword
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 	}
@@ -492,6 +535,21 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	stats.Frontend.Add("bind_successes", 1)
 	h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind success")
 	return ldap.LDAPResultSuccess, nil
+}
+
+func classifyBindResult(code ldap.LDAPResultCode) string {
+	switch code {
+	case ldap.LDAPResultSuccess:
+		return ""
+	case ldap.LDAPResultInvalidCredentials:
+		return audit.ReasonInvalidCredentials
+	case ldap.LDAPResultUnwillingToPerform:
+		return audit.ReasonUnknown
+	case ldap.LDAPResultOperationsError:
+		return audit.ReasonBackendError
+	default:
+		return audit.ReasonUnknown
+	}
 }
 
 /*
@@ -923,7 +981,12 @@ func (l LDAPOpsHelper) preFilterEntries(ctx context.Context, searchBaseDN string
 	return filteredEntries
 }
 
-func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN string, checkGroup bool) (userWhenFound *config.User, resultCode ldap.LDAPResultCode) {
+func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN string, checkGroup bool) (*config.User, ldap.LDAPResultCode) {
+	user, code, _ := l.findUserWithReason(ctx, h, bindDN, checkGroup)
+	return user, code
+}
+
+func (l LDAPOpsHelper) findUserWithReason(ctx context.Context, h LDAPOpsHandler, bindDN string, checkGroup bool) (userWhenFound *config.User, resultCode ldap.LDAPResultCode, reasonCategory string) {
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.findUser")
 	defer span.End()
 
@@ -938,14 +1001,14 @@ func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN st
 		foundUser, user, _ = h.FindUser(ctx, bindDN, true)
 		if !foundUser {
 			h.GetLog().Info().Str("userprincipalname", bindDN).Msg("User not found")
-			return nil, ldap.LDAPResultInvalidCredentials
+			return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonAccountNotFound
 		}
 	} else {
 		// parse the bindDN - ensure that the bindDN ends with the BaseDN
 		if !strings.HasSuffix(bindDN, baseDN) {
 			h.GetLog().Info().Str("binddn", bindDN).Str("basedn", h.GetBackend().BaseDN).Msg("BindDN not part of our BaseDN")
 			// h.GetLog().Warning(fmt.Sprintf("Bind Error: BindDN %s not our BaseDN %s", bindDN, baseDN))
-			return nil, ldap.LDAPResultInvalidCredentials
+			return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonInvalidBindDN
 		}
 		parts := strings.Split(strings.TrimSuffix(bindDN, baseDN), ",")
 		groupName := ""
@@ -960,7 +1023,7 @@ func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN st
 			for _, part := range parts {
 				h.GetLog().Info().Str("part", part).Msg("Parts")
 			}
-			return nil, ldap.LDAPResultInvalidCredentials
+			return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonInvalidBindDN
 		}
 
 		// find the user
@@ -968,7 +1031,7 @@ func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN st
 		foundUser, user, _ = h.FindUser(ctx, userName, false)
 		if !foundUser {
 			h.GetLog().Info().Str("username", userName).Msg("User not found")
-			return nil, ldap.LDAPResultInvalidCredentials
+			return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonAccountNotFound
 		}
 		if checkGroup {
 			// find the group
@@ -978,19 +1041,19 @@ func (l LDAPOpsHelper) findUser(ctx context.Context, h LDAPOpsHandler, bindDN st
 				foundGroup, group, _ = h.FindGroup(ctx, groupName)
 				if !foundGroup {
 					h.GetLog().Info().Str("groupname", groupName).Msg("Group not found")
-					return nil, ldap.LDAPResultInvalidCredentials
+					return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonGroupMembershipMismatch
 				}
 			}
 			// validate group membership
 			if foundGroup {
 				if user.PrimaryGroup != group.GIDNumber {
 					h.GetLog().Info().Str("username", userName).Int("primarygroup", user.PrimaryGroup).Int("groupid", group.GIDNumber).Msg("primary group mismatch")
-					return nil, ldap.LDAPResultInvalidCredentials
+					return nil, ldap.LDAPResultInvalidCredentials, audit.ReasonGroupMembershipMismatch
 				}
 			}
 		}
 	}
-	return &user, ldap.LDAPResultSuccess
+	return &user, ldap.LDAPResultSuccess, ""
 }
 
 func (l LDAPOpsHelper) checkCapability(ctx context.Context, user config.User, action string, objects []string) bool {

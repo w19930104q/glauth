@@ -14,6 +14,7 @@ import (
 	"github.com/arl/statsviz"
 	docopt "github.com/docopt/docopt-go"
 	"github.com/fsnotify/fsnotify"
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	_tls "github.com/glauth/glauth/v2/internal/tls"
 	"github.com/glauth/glauth/v2/internal/toml"
@@ -51,6 +52,11 @@ Options:
   --check-config            Check configuration file and exit.
   -h, --help                Show this screen.
   --version                 Show version.
+
+Offline audit query:
+  glauth audit-query --file <audit.jsonl> [--account <account>] \
+    [--start <RFC3339|YYYY-MM-DD>] [--end <RFC3339|YYYY-MM-DD>] \
+    [--reason <category>] [--format table|json]
 `
 
 var (
@@ -62,6 +68,10 @@ var (
 )
 
 func main() {
+
+	if len(os.Args) > 1 && os.Args[1] == "audit-query" {
+		os.Exit(runAuditQuery(os.Args[2:]))
+	}
 
 	if err := parseArgs(); err != nil {
 		fmt.Println("Could not parse command-line arguments")
@@ -112,6 +122,35 @@ func startService() {
 	// stats
 	stats.General.Set("version", stats.Stringer(version.Version))
 
+	auditEnabled := activeConfig.Audit.Enabled == nil || *activeConfig.Audit.Enabled
+	if activeConfig.Audit.Path == "" {
+		activeConfig.Audit.Path = "glauth-auth-audit.jsonl"
+	}
+	if activeConfig.Audit.MaxRecords <= 0 {
+		activeConfig.Audit.MaxRecords = audit.DefaultMaxRecords
+	}
+	if activeConfig.Audit.QueueSize <= 0 {
+		activeConfig.Audit.QueueSize = audit.DefaultQueueSize
+	}
+	auditRecorder, auditErr := audit.NewRecorder(audit.Config{
+		Enabled:    auditEnabled,
+		Path:       activeConfig.Audit.Path,
+		MaxRecords: activeConfig.Audit.MaxRecords,
+		QueueSize:  activeConfig.Audit.QueueSize,
+	}, &log)
+	if auditErr != nil {
+		log.Error().Err(auditErr).Msg("could not start authentication audit recorder")
+		os.Exit(1)
+	}
+	if auditRecorder.Enabled() {
+		log.Info().
+			Str("path", activeConfig.Audit.Path).
+			Int("max_records", activeConfig.Audit.MaxRecords).
+			Msg("Authentication audit enabled")
+	} else {
+		log.Info().Msg("Authentication audit disabled")
+	}
+
 	// web API
 	if activeConfig.API.Enabled {
 		log.Info().Msg("Web API enabled")
@@ -128,6 +167,7 @@ func startService() {
 			frontend.Logger(log),
 			frontend.Config(&activeConfig.API),
 		)
+		audit.RegisterHTTPRoutes(http.DefaultServeMux, auditRecorder, activeConfig.API.SecretToken)
 	}
 
 	monitor := monitoring.NewMonitor(&log)
@@ -171,6 +211,7 @@ func startService() {
 		server.LDAPSTLSConfig(ldapstlsConfig),
 		server.Monitor(monitor),
 		server.Tracer(tracer),
+		server.Audit(auditRecorder),
 	)
 
 	if err != nil {
@@ -205,6 +246,9 @@ func startService() {
 	// Doesn't block if no connections, but will otherwise wait
 	// until the timeout deadline.
 	s.Shutdown()
+	if err := auditRecorder.Close(); err != nil {
+		log.Error().Err(err).Msg("could not close authentication audit log cleanly")
+	}
 
 	// Optionally, you could run srv.Shutdown in a goroutine and block on
 	// <-ctx.Done() if your application should wait for other services

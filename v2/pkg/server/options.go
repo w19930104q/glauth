@@ -7,6 +7,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	"github.com/glauth/glauth/v2/pkg/config"
 )
@@ -23,6 +24,7 @@ type Options struct {
 	Monitor        monitoring.MonitorInterface
 	Tracer         trace.Tracer
 	Context        context.Context
+	Audit          *audit.Recorder
 }
 
 // newOptions initializes the available default options.
@@ -82,5 +84,12 @@ func Monitor(val monitoring.MonitorInterface) Option {
 func Tracer(val trace.Tracer) Option {
 	return func(o *Options) {
 		o.Tracer = val
+	}
+}
+
+// Audit provides the authentication audit recorder to every backend.
+func Audit(val *audit.Recorder) Option {
+	return func(o *Options) {
+		o.Audit = val
 	}
 }

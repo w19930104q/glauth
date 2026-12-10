@@ -7,6 +7,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/GeertJohan/yubigo"
+	"github.com/glauth/glauth/v2/internal/audit"
 	"github.com/glauth/glauth/v2/internal/monitoring"
 	"github.com/glauth/glauth/v2/pkg/config"
 )
@@ -26,6 +27,7 @@ type Options struct {
 	LDAPHelper LDAPOpsHelper
 	Monitor    monitoring.MonitorInterface
 	Tracer     trace.Tracer
+	Audit      *audit.Recorder
 }
 
 // newOptions initializes the available default options.
@@ -117,5 +119,12 @@ func Monitor(val monitoring.MonitorInterface) Option {
 func Tracer(val trace.Tracer) Option {
 	return func(o *Options) {
 		o.Tracer = val
+	}
+}
+
+// Audit provides the persistent authentication audit recorder.
+func Audit(val *audit.Recorder) Option {
+	return func(o *Options) {
+		o.Audit = val
 	}
 }
